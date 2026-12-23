@@ -1,0 +1,176 @@
+========================================================
+WPA2-PSK: THE 4-WAY HANDSHAKE & OFFLINE CRACKING
+========================================================
+
+
+1. THE KEY HIERARCHY
+--------------------------------------------------------
+passphrase + SSID
+   -> PBKDF2 (4096 iterations, SSID as salt)
+   => PMK   (long-lived; same every session)
+
+PMK + ANonce + SNonce + AP_MAC + Client_MAC
+   -> PRF
+   => PTK   (fresh per session; nonces provide freshness)
+
+PTK splits into:
+   - KCK (Key Confirmation Key) -> computes/verifies MICs
+   - KEK (Key Encryption Key)   -> encrypts the GTK in transit
+   - TK  (Temporal Key)         -> encrypts your actual data
+
+Notes:
+- PMK changes only if the password or SSID changes.
+- Same password on a differently-named network = different PMK.
+- The PTK is computed at both ends and is NEVER transmitted.
+
+
+2. THE PTK FORMULA
+--------------------------------------------------------
+PTK = PRF(PMK, ANonce + SNonce + AP_MAC + Client_MAC)
+
+Inputs only: PMK (from passphrase + SSID), both nonces,
+both MACs. The MIC is NOT an input.
+
+
+3. THE 4-WAY HANDSHAKE, FRAME BY FRAME
+--------------------------------------------------------
+Msg 1  AP -> Client : ANonce
+       Client computes PTK on receipt.
+       AP still cannot (no SNonce yet).
+
+Msg 2  Client -> AP : SNonce + MIC
+       AP learns SNonce, computes its own PTK,
+       verifies the MIC.
+
+Msg 3  AP -> Client : GTK (encrypted with KEK) + MIC
+       Group key delivered.
+
+Msg 4  Client -> AP : ACK
+       Handshake complete; encrypted traffic begins.
+
+Key timing points:
+- Message 1 has NO MIC. When the AP sends it, the AP has
+  no PTK yet (no SNonce), so no KCK to key a MIC with.
+- The PTK is computed at each end, never sent. Message 2
+  carries the SNonce (the last missing ingredient), not
+  the finished key.
+- Client computes PTK on receiving msg 1.
+  AP computes PTK on receiving msg 2.
+
+
+4. WHAT THE MIC DOES
+--------------------------------------------------------
+The MIC is a keyed hash (HMAC, keyed by the KCK) over the
+handshake frame. It is an OUTPUT used for verification,
+not an ingredient.
+
+- Same PMK (same password) -> identical PTK -> identical
+  KCK -> matching MICs.
+- A matching MIC proves the sender holds the correct key
+  WITHOUT transmitting the password, and that the frame
+  was not tampered with.
+- Both sides verify each other's MICs = mutual auth.
+
+Analogy: the nonces/MACs/SSID/passphrase are the numbers
+you dial into a combination lock; the MIC is the "click"
+that confirms the combination was right - not one of the
+numbers, just the confirmation.
+
+
+5. IMPLICIT AUTHENTICATION (PSK vs ENTERPRISE)
+--------------------------------------------------------
+WPA2-Personal (PSK):
+- Authentication and key setup are the SAME act. No
+  separate login. You prove you're authorized by being
+  able to derive a working PTK.
+- It authenticates KNOWLEDGE OF THE PASSPHRASE, not
+  identity. Every device with the password is equal and
+  indistinguishable.
+
+WPA2-Enterprise:
+- The two are split. Authentication happens first via
+  802.1X / EAP against a RADIUS server (per-user creds),
+  which produces a unique per-user, per-session PMK
+  pushed to the AP. The same 4-way handshake then runs
+  on top.
+- Because the PMK is not a guessable shared passphrase,
+  the offline capture-and-guess attack mostly does not
+  apply.
+
+
+6. THE GTK
+--------------------------------------------------------
+- PTK protects UNICAST traffic (one client <-> AP).
+- GTK (Group Temporal Key) protects BROADCAST/MULTICAST -
+  the same key shared by every client.
+- Unlike the PTK, the GTK is NOT derived from the
+  passphrase. The AP generates it (from a random GMK) and
+  DISTRIBUTES it, encrypted under each client's KEK, in
+  message 3.
+- Every client holds the same GTK, so the AP can rotate
+  it independently (e.g. when a client leaves) via a
+  small two-message group key handshake - no need to
+  redo the full 4-way exchange.
+
+
+7. OFFLINE CRACKING WITH AIRCRACK-NG
+--------------------------------------------------------
+What the attacker must capture:
+   - ANonce (msg 1), SNonce (msg 2)
+   - AP MAC (BSSID) and Client MAC (in the 802.11 headers)
+   - SSID (needed for the PMK step; broadcast in clear)
+   - A captured MIC + the exact EAPOL frame it covered.
+     Message 2's MIC is the standard target (earliest
+     verifiable MIC, travels with the SNonce).
+   Capturing messages 1 and 2 gives the complete set.
+
+Workflow:
+   # 1. Monitor mode
+   airmon-ng check kill
+   airmon-ng start wlan0            # -> wlan0mon
+
+   # 2. Find the target (note BSSID + channel)
+   airodump-ng wlan0mon
+
+   # 3. Capture, locked to channel + BSSID
+   airodump-ng -c 6 --bssid AA:BB:CC:DD:EE:FF -w capture wlan0mon
+
+   # 4. (Optional) force a reconnect for a fresh handshake
+   aireplay-ng --deauth 5 -a AA:BB:CC:DD:EE:FF -c <client_mac> wlan0mon
+
+   # 5. Crack offline against a wordlist
+   aircrack-ng -w wordlist.txt -b AA:BB:CC:DD:EE:FF capture-01.cap
+
+What the cracker does per guess:
+   for each guess in wordlist:
+       PMK  = PBKDF2(guess, SSID)
+       PTK  = PRF(PMK, ANonce + SNonce + AP_MAC + Client_MAC)
+       KCK  = slice of PTK
+       MIC' = HMAC(KCK, captured_message_2_frame)  # MIC field zeroed
+       if MIC' == captured_MIC:  -> guess is the password
+
+It is the IDENTICAL verification the AP performs, just run
+offline millions of times against a file. The only unknown
+is the passphrase; the captured MIC is the oracle that
+signals a correct guess. Because it's offline, there is no
+rate-limiting or lockout - speed is bounded only by the
+attacker's hardware (GPUs via hashcat after converting the
+capture).
+
+
+8. DEFENSES (STRAIGHT OUT OF THE MECHANICS)
+--------------------------------------------------------
+- Long, random passphrase (15+ mixed chars). The attack is
+  dictionary/brute-force bound; if the password is in no
+  wordlist and infeasible against 4096-iteration PBKDF2, it
+  can't be cracked this way.
+- Unique SSID. The SSID is the salt - common/default SSIDs
+  enable precomputed tables.
+- WPA3. Replaces this exchange with SAE (Dragonfly), which
+  resists offline capture-and-guess.
+
+NOTE: Only run capture/crack tooling against networks you
+own or are explicitly authorized to test. Unauthorized
+network access is illegal in most jurisdictions regardless
+of intent.
+========================================================
