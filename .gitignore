@@ -4,3 +4,12 @@
 # Except these
 !/.gitignore
 !/for_github/
+
+# Never upload these, from any project
+.env
+.env.*
+*.kdbx
+*.key
+*.keyx
+__pycache__/
+.venv/

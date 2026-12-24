@@ -1,0 +1,6 @@
+# Trained models: contain readable copies of your scripts
+models/
+
+# Compressed output
+*.psq
+*.sqz
